@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>YOLO Classification Stream</title>
+    <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>Classifição com YOLO em tempo real</h1>
+            <p>Live object detection from streaming video</p>
+        </div>
+        
+        <div class="video-container">
+            <img id="videoFrame" src="/frame.jpg" alt="Classification Stream">
+        </div>
+        
+        <div class="stats">
+            <div class="stat-card">
+                <h3>Total de frames</h3>
+                <div class="stat-value" id="frameCount">0</div>
+            </div>
+            <div class="stat-card">
+                <h3>FPS</h3>
+                <div class="stat-value" id="fps">0</div>
+                <span class="stat-unit">fps</span>
+            </div>
+            <div class="stat-card">
+                <h3>Tempo de inferência</h3>
+                <div class="stat-value" id="inferenceTime">0</div>
+                <span class="stat-unit">ms</span>
+            </div>
+            <div class="stat-card">
+                <h3>Objetos detetados</h3>
+                <div class="stat-value" id="detectionCount">0</div>
+            </div>
+        </div>
+        
+        <div class="detections">
+            <h3>Deteções atuais</h3>
+            <div class="detection-list" id="detectionList">
+                <div>À espera de deteções...</div>
+            </div>
+        </div>
+        
+        <div class="status-bar">
+            <div>
+                <span class="status-indicator"></span>
+                <span class="status-text" id="statusText">Conectado</span>
+            </div>
+            <div>
+                <button class="btn" onclick="location.reload()">Recarregar</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/js/app.js"></script>
+</body>
+</html>
