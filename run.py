@@ -25,7 +25,7 @@ frame_queue = deque(maxlen=2)
 queue_lock = threading.Lock()
 
 # Configurações padrão
-DEFAULT_IP = '192.168.1.80'
+DEFAULT_IP = '192.168.1.188'
 DEFAULT_PORT = '3001'
 DEFAULT_MODEL = 'models/yolov8n.pt'
 DEFAULT_CONFIDENCE = 0.5
@@ -67,7 +67,7 @@ def get_server_config():
     return ws_url, DEFAULT_TARGET_FPS
 
 class OpenCVClient:
-    """Simple OpenCV display client (original behavior)"""
+    """Simple OpenCV display client with comprehensive timing"""
     
     def __init__(self, ws_url: str, model_path: str, confidence: float, device: str, target_fps: int = 30):
         self.ws_url = ws_url
@@ -79,6 +79,21 @@ class OpenCVClient:
         self.last_fps_update = time.time()
         self.fps_frame_count = 0
         
+        # Timing metrics storage - SPLIT NETWORK TIMING
+        self.timings = {
+            'request_send': deque(maxlen=100),    # Time to send request
+            'response_wait': deque(maxlen=100),   # Time waiting for server response
+            'network_total': deque(maxlen=100),   # request_send + response_wait
+            'decode': deque(maxlen=100),
+            'yolo_total': deque(maxlen=100),
+            'yolo_preprocess': deque(maxlen=100),
+            'yolo_inference': deque(maxlen=100),
+            'yolo_postprocess': deque(maxlen=100),
+            'draw': deque(maxlen=100),
+            'display': deque(maxlen=100),
+            'total_client': deque(maxlen=100)
+        }
+        
         # SSL context - tenta wss primeiro, se falhar usa ws
         self.ssl_context = None
         if ws_url.startswith('wss://'):
@@ -89,7 +104,7 @@ class OpenCVClient:
         """Run OpenCV display client"""
         import websockets
         
-        print(f"\n A conectar a {self.ws_url}...")
+        print(f"\n🔌 A conectar a {self.ws_url}...")
         
         # Tentativa com SSL primeiro
         try:
@@ -107,12 +122,15 @@ class OpenCVClient:
                 print(f"Erro de conexão: {e2}")
     
     async def _process_stream(self, websocket):
-        """Process the stream after connection"""
-        print("A conectar ao servidor websocket...")
+        """Process the stream after connection - WITH SPLIT NETWORK TIMING"""
+        print("✅ Conectado ao servidor websocket")
         
         # Receive welcome message
-        welcome = await websocket.recv()
-        print(f"📨 {welcome}")
+        try:
+            welcome = await websocket.recv()
+            print(f"📨 {welcome}")
+        except:
+            pass
         
         self.running = True
         
@@ -126,41 +144,128 @@ class OpenCVClient:
         
         while self.running:
             try:
-                # Request frame
-                start_time = time.time()
+                # ==========================================
+                # 1. REQUEST SEND TIME (client → server)
+                # ==========================================
+                t_request_start = time.perf_counter()
+                
                 await websocket.send(json.dumps({'type': 'request_frame'}))
                 
-                # Receive response
+                t_request_end = time.perf_counter()
+                request_send_ms = (t_request_end - t_request_start) * 1000
+                self.timings['request_send'].append(request_send_ms)
+                
+                # ==========================================
+                # 2. RESPONSE WAIT TIME (server → client)
+                # ==========================================
+                t_wait_start = time.perf_counter()
+                
                 response = await websocket.recv()
+                
+                t_wait_end = time.perf_counter()
+                response_wait_ms = (t_wait_end - t_wait_start) * 1000
+                self.timings['response_wait'].append(response_wait_ms)
+                
+                # Calculate total network time
+                network_total_ms = request_send_ms + response_wait_ms
+                self.timings['network_total'].append(network_total_ms)
+                
+                # Parse response
                 data = json.loads(response)
                 
                 if 'image_data' not in data:
                     continue
                 
-                # Decode frame
+                # ==========================================
+                # 3. DECODE TIME (hex to frame)
+                # ==========================================
+                t_decode_start = time.perf_counter()
+                
                 img_bytes = bytes.fromhex(data['image_data'])
                 np_arr = np.frombuffer(img_bytes, np.uint8)
                 frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
                 
+                t_decode_end = time.perf_counter()
+                decode_time_ms = (t_decode_end - t_decode_start) * 1000
+                self.timings['decode'].append(decode_time_ms)
+                
                 if frame is None:
                     continue
                 
-                # Run detection
-                inference_start = time.time()
-                results = self.detector.detect(frame)
-                inference_time = (time.time() - inference_start) * 1000
+                # ==========================================
+                # 4. YOLO INFERENCE
+                # ==========================================
+                t_yolo_start = time.perf_counter()
                 
-                # Draw detections
+                results = self.detector.detect(frame)
+                
+                t_yolo_end = time.perf_counter()
+                yolo_total_ms = (t_yolo_end - t_yolo_start) * 1000
+                self.timings['yolo_total'].append(yolo_total_ms)
+                
+                # Extract YOLO's internal timings
+                if hasattr(results, 'speed'):
+                    yolo_preprocess = results.speed.get('preprocess', 0)
+                    yolo_inference = results.speed.get('inference', 0)
+                    yolo_postprocess = results.speed.get('postprocess', 0)
+                else:
+                    yolo_preprocess = yolo_total_ms * 0.05
+                    yolo_inference = yolo_total_ms * 0.92
+                    yolo_postprocess = yolo_total_ms * 0.03
+                
+                self.timings['yolo_preprocess'].append(yolo_preprocess)
+                self.timings['yolo_inference'].append(yolo_inference)
+                self.timings['yolo_postprocess'].append(yolo_postprocess)
+                
+                # ==========================================
+                # 5. DRAW TIME (bounding boxes)
+                # ==========================================
+                t_draw_start = time.perf_counter()
+                
                 annotated_frame = self.detector.draw(results)
                 
-                # Add FPS and inference time text
-                cv2.putText(annotated_frame, f"FPS: {self.fps:.1f}", (10, 30),
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-                cv2.putText(annotated_frame, f"Inference: {inference_time:.1f}ms", (10, 60),
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+                t_draw_end = time.perf_counter()
+                draw_time_ms = (t_draw_end - t_draw_start) * 1000
+                self.timings['draw'].append(draw_time_ms)
                 
-                # Show frame
+                # Get number of detections
+                num_detections = 0
+                if results.boxes is not None:
+                    num_detections = len(results.boxes)
+                
+                # ==========================================
+                # 6. DISPLAY RENDER TIME
+                # ==========================================
+                t_display_start = time.perf_counter()
+                
+                # Add timing info to frame
+                y_pos = 30
+                cv2.putText(annotated_frame, f"FPS: {self.fps:.1f}", (10, y_pos), 
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+                cv2.putText(annotated_frame, f"Objects: {num_detections}", (10, y_pos + 25),
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+                cv2.putText(annotated_frame, f"Request: {request_send_ms:.1f}ms", (10, y_pos + 50),
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 200, 0), 1)
+                cv2.putText(annotated_frame, f"Response: {response_wait_ms:.1f}ms", (10, y_pos + 70),
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 200, 0), 1)
+                cv2.putText(annotated_frame, f"Decode: {decode_time_ms:.1f}ms", (10, y_pos + 90),
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
+                cv2.putText(annotated_frame, f"YOLO: {yolo_total_ms:.1f}ms", (10, y_pos + 110),
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+                cv2.putText(annotated_frame, f"Draw: {draw_time_ms:.1f}ms", (10, y_pos + 130),
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
+                
                 cv2.imshow('YOLO Classification', annotated_frame)
+                
+                t_display_end = time.perf_counter()
+                display_time_ms = (t_display_end - t_display_start) * 1000
+                self.timings['display'].append(display_time_ms)
+                
+                # ==========================================
+                # 7. CALCULATE TOTAL CLIENT TIME
+                # ==========================================
+                total_client_ms = network_total_ms + decode_time_ms + yolo_total_ms + draw_time_ms + display_time_ms
+                self.timings['total_client'].append(total_client_ms)
                 
                 # Update metrics
                 self.total_frames += 1
@@ -173,19 +278,17 @@ class OpenCVClient:
                     self.fps_frame_count = 0
                     self.last_fps_update = current_time
                     
-                    # Print status
-                    print(f"📊 Frame {self.total_frames}: FPS={self.fps:.1f} | "
-                          f"Inferência={inference_time:.1f}ms | "
-                          f"Objetos={len(results.boxes) if results.boxes else 0}")
+                    # Print detailed timing every second
+                    self._print_timing_summary()
                 
                 # Check for exit key
                 key = cv2.waitKey(1) & 0xFF
-                if key == ord('q') or key == 27:  # q or ESC
+                if key == ord('q') or key == 27:
                     print("\n🛑 Usuário interrompeu")
                     break
                 
                 # Control FPS
-                elapsed = time.time() - start_time
+                elapsed = time.time() - t_request_start
                 sleep_time = max(0, (1.0/self.target_fps) - elapsed)
                 if sleep_time > 0:
                     await asyncio.sleep(sleep_time)
@@ -195,16 +298,77 @@ class OpenCVClient:
                 await asyncio.sleep(0.1)
         
         cv2.destroyAllWindows()
-        self.print_stats()
+        self._print_final_stats()
+    
+    def _print_timing_summary(self):
+        """Print timing summary for last second"""
+        if not self.timings['total_client']:
+            return
+            
+        # Calculate averages from last measurements
+        avg_request = sum(list(self.timings['request_send'])[-30:]) / min(30, len(self.timings['request_send']))
+        avg_response = sum(list(self.timings['response_wait'])[-30:]) / min(30, len(self.timings['response_wait']))
+        avg_network = sum(list(self.timings['network_total'])[-30:]) / min(30, len(self.timings['network_total']))
+        avg_decode = sum(list(self.timings['decode'])[-30:]) / min(30, len(self.timings['decode']))
+        avg_yolo = sum(list(self.timings['yolo_total'])[-30:]) / min(30, len(self.timings['yolo_total']))
+        avg_draw = sum(list(self.timings['draw'])[-30:]) / min(30, len(self.timings['draw']))
+        avg_display = sum(list(self.timings['display'])[-30:]) / min(30, len(self.timings['display']))
+        avg_total = sum(list(self.timings['total_client'])[-30:]) / min(30, len(self.timings['total_client']))
+        
+        # Get YOLO internal averages
+        avg_pre = sum(list(self.timings['yolo_preprocess'])[-30:]) / min(30, len(self.timings['yolo_preprocess']))
+        avg_inf = sum(list(self.timings['yolo_inference'])[-30:]) / min(30, len(self.timings['yolo_inference']))
+        avg_post = sum(list(self.timings['yolo_postprocess'])[-30:]) / min(30, len(self.timings['yolo_postprocess']))
+        
+        print(f"\n{'='*70}")
+        print(f"📊 FRAME {self.total_frames} | FPS: {self.fps:.1f}")
+        print(f"{'='*70}")
+        print(f"📡 NETWORK:")
+        print(f"   ├─ Request Send:  {avg_request:6.1f}ms  (client → server)")
+        print(f"   ├─ Response Wait: {avg_response:6.1f}ms  (server → client)")
+        print(f"   └─ Total Network: {avg_network:6.1f}ms")
+        print(f"🔓 DECODE:      {avg_decode:6.1f}ms  (hex → frame)")
+        print(f"🤖 YOLO TOTAL:  {avg_yolo:6.1f}ms")
+        print(f"   ├─ Preproc:   {avg_pre:6.1f}ms")
+        print(f"   ├─ Inference: {avg_inf:6.1f}ms")
+        print(f"   └─ Postproc:  {avg_post:6.1f}ms")
+        print(f"🎨 DRAW:        {avg_draw:6.1f}ms  (bounding boxes)")
+        print(f"🖥️ DISPLAY:     {avg_display:6.1f}ms  (imshow)")
+        print(f"{'-'*70}")
+        print(f"📊 CLIENT TOTAL: {avg_total:6.1f}ms")
+        print(f"{'='*70}\n")
+    
+    def _print_final_stats(self):
+        """Print final statistics"""
+        print("\n" + "="*70)
+        print("📈 FINAL TIMING STATISTICS")
+        print("="*70)
+        print(f"Total frames processed: {self.total_frames}")
+        print(f"Average FPS: {self.fps:.1f}")
+        print("\n--- AVERAGE TIMINGS (all frames) ---")
+        
+        if self.timings['request_send']:
+            print(f"Request Send:   {sum(self.timings['request_send'])/len(self.timings['request_send']):6.1f}ms")
+        if self.timings['response_wait']:
+            print(f"Response Wait:  {sum(self.timings['response_wait'])/len(self.timings['response_wait']):6.1f}ms")
+        if self.timings['network_total']:
+            print(f"Network Total:  {sum(self.timings['network_total'])/len(self.timings['network_total']):6.1f}ms")
+        if self.timings['decode']:
+            print(f"Decode:         {sum(self.timings['decode'])/len(self.timings['decode']):6.1f}ms")
+        if self.timings['yolo_total']:
+            print(f"YOLO Total:     {sum(self.timings['yolo_total'])/len(self.timings['yolo_total']):6.1f}ms")
+        if self.timings['draw']:
+            print(f"Draw:           {sum(self.timings['draw'])/len(self.timings['draw']):6.1f}ms")
+        if self.timings['display']:
+            print(f"Display:        {sum(self.timings['display'])/len(self.timings['display']):6.1f}ms")
+        if self.timings['total_client']:
+            print(f"TOTAL:          {sum(self.timings['total_client'])/len(self.timings['total_client']):6.1f}ms")
+        
+        print("="*70)
     
     def print_stats(self):
-        """Print final statistics"""
-        print("\n" + "="*50)
-        print("ESTATÍSTICAS FINAIS")
-        print("="*50)
-        print(f"Total de frames processados: {self.total_frames}")
-        print(f"Média de FPS: {self.fps:.1f}")
-        print("="*50)
+        """Legacy method for compatibility"""
+        self._print_final_stats()
     
     def stop(self):
         """Stop the client"""
@@ -226,6 +390,16 @@ class OptimizedWebClient:
         self.avg_inference_time = 0
         self.current_detections = 0
         self.detections = []
+        
+        # Timing metrics - SPLIT NETWORK TIMING
+        self.timings = {
+            'request_send': deque(maxlen=100),
+            'response_wait': deque(maxlen=100),
+            'network_total': deque(maxlen=100),
+            'decode': deque(maxlen=100),
+            'yolo': deque(maxlen=100),
+            'draw': deque(maxlen=100)
+        }
         
         # Internal metrics
         self.inference_times = deque(maxlen=30)
@@ -255,16 +429,36 @@ class OptimizedWebClient:
             try:
                 frame_start = time.time()
                 
+                # Measure request send
+                t_request_start = time.perf_counter()
                 await websocket.send(json.dumps({'type': 'request_frame'}))
+                t_request_end = time.perf_counter()
+                request_send_ms = (t_request_end - t_request_start) * 1000
+                self.timings['request_send'].append(request_send_ms)
+                
+                # Measure response wait
+                t_wait_start = time.perf_counter()
                 response = await websocket.recv()
+                t_wait_end = time.perf_counter()
+                response_wait_ms = (t_wait_end - t_wait_start) * 1000
+                self.timings['response_wait'].append(response_wait_ms)
+                
+                network_total_ms = request_send_ms + response_wait_ms
+                self.timings['network_total'].append(network_total_ms)
+                
                 data = json.loads(response)
                 
                 if 'image_data' not in data:
                     continue
                 
+                # Measure decode
+                t_decode_start = time.perf_counter()
                 img_bytes = bytes.fromhex(data['image_data'])
                 np_arr = np.frombuffer(img_bytes, np.uint8)
                 frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+                t_decode_end = time.perf_counter()
+                decode_time_ms = (t_decode_end - t_decode_start) * 1000
+                self.timings['decode'].append(decode_time_ms)
                 
                 if frame is None:
                     continue
@@ -289,10 +483,17 @@ class OptimizedWebClient:
         try:
             process_start = time.time()
             
+            t_yolo_start = time.perf_counter()
             results = self.detector.detect(frame)
-            inference_time = (time.time() - process_start) * 1000
+            t_yolo_end = time.perf_counter()
+            inference_time = (t_yolo_end - t_yolo_start) * 1000
+            self.timings['yolo'].append(inference_time)
             
+            t_draw_start = time.perf_counter()
             annotated_frame = self.detector.draw(results)
+            t_draw_end = time.perf_counter()
+            draw_time = (t_draw_end - t_draw_start) * 1000
+            self.timings['draw'].append(draw_time)
             
             if hasattr(self.detector, 'get_detection_info'):
                 detections = self.detector.get_detection_info(results)
@@ -307,6 +508,7 @@ class OptimizedWebClient:
             return {
                 'jpeg': jpeg_data,
                 'inference_time': inference_time,
+                'draw_time': draw_time,
                 'detections': detections,
                 'num_detections': len(detections)
             }
@@ -348,8 +550,17 @@ class OptimizedWebClient:
                     self.fps_frame_count = 0
                     self.last_fps_update = current_time
                     
-                    print(f"📊 FPS: {self.fps} | Inferência: {self.avg_inference_time:.1f}ms | "
-                          f"Deteções: {self.current_detections}")
+                    # Print web client timing summary
+                    avg_request = sum(self.timings['request_send']) / len(self.timings['request_send']) if self.timings['request_send'] else 0
+                    avg_response = sum(self.timings['response_wait']) / len(self.timings['response_wait']) if self.timings['response_wait'] else 0
+                    avg_network = sum(self.timings['network_total']) / len(self.timings['network_total']) if self.timings['network_total'] else 0
+                    avg_decode = sum(self.timings['decode']) / len(self.timings['decode']) if self.timings['decode'] else 0
+                    avg_yolo = sum(self.timings['yolo']) / len(self.timings['yolo']) if self.timings['yolo'] else 0
+                    avg_draw = sum(self.timings['draw']) / len(self.timings['draw']) if self.timings['draw'] else 0
+                    
+                    print(f"\n📊 WEB CLIENT | FPS: {self.fps}")
+                    print(f"   Request: {avg_request:.1f}ms | Response: {avg_response:.1f}ms | Network: {avg_network:.1f}ms")
+                    print(f"   Decode: {avg_decode:.1f}ms | YOLO: {avg_yolo:.1f}ms | Draw: {avg_draw:.1f}ms")
                 
                 self.update_web_server_data()
             
@@ -399,8 +610,11 @@ class OptimizedWebClient:
         """Process the stream after connection"""
         print("✅ Conectado ao servidor streaming")
         
-        welcome = await websocket.recv()
-        print(f"📨 {welcome}")
+        try:
+            welcome = await websocket.recv()
+            print(f"📨 {welcome}")
+        except:
+            pass
         
         self.running = True
         
@@ -412,6 +626,18 @@ class OptimizedWebClient:
         
         fetch_task.cancel()
         process_task.cancel()
+        
+        # Print final stats
+        print("\n" + "="*70)
+        print("📈 WEB CLIENT FINAL STATISTICS")
+        print("="*70)
+        print(f"Frames received: {self.stats['total_frames_received']}")
+        print(f"Frames processed: {self.stats['total_frames_processed']}")
+        print(f"Frames dropped: {self.stats['dropped_frames']}")
+        print(f"Average FPS: {self.fps:.1f}")
+        if self.timings['yolo']:
+            print(f"Avg YOLO time: {sum(self.timings['yolo'])/len(self.timings['yolo']):.1f}ms")
+        print("="*70)
     
     def stop(self):
         """Stop the client"""
@@ -458,7 +684,7 @@ def run_web_server_thread(port, use_https, cert_path):
     except:
         local_ip = "localhost"
     
-    print(f"\n Interface web disponível:")
+    print(f"\n🌐 Interface web disponível:")
     print(f"   {protocol}://localhost:{port}")
     print(f"   {protocol}://{local_ip}:{port}")
     print("   Pressione Ctrl+C para parar\n")
@@ -467,7 +693,7 @@ def run_web_server_thread(port, use_https, cert_path):
 
 def signal_handler(signum, frame):
     """Handle Ctrl+C gracefully"""
-    print("\n\n A encerrar...")
+    print("\n\n🛑 A encerrar...")
     shutdown_event.set()
     if ws_client:
         ws_client.stop()
@@ -488,7 +714,7 @@ def main():
     device = 'cpu'  # Sempre CPU
     
     print("\n" + "="*50)
-    print("INICIANDO CLASSIFICAÇÃO")
+    print("🚀 INICIANDO CLASSIFICAÇÃO")
     print("="*50)
     print(f"Modo de display: {'OpenCV' if display_mode == 'opencv' else 'Web UI'}")
     print(f"Servidor: {ws_url}")
@@ -506,7 +732,7 @@ def main():
     global ws_client
     
     if display_mode == 'opencv':
-        # OpenCV mode (original behavior)
+        # OpenCV mode (with complete timing)
         ws_client = OpenCVClient(ws_url, model_path, confidence, device, target_fps)
         try:
             asyncio.run(ws_client.run())

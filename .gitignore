@@ -211,3 +211,6 @@ certs/
 *.key
 *.crt
 *.cert
+
+# Logs
+logs/
