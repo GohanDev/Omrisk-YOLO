@@ -7,7 +7,7 @@ import cv2
 from app.utils.image import hex_to_frame
 from app.yolo.detector import YoloDetector
 
-WS_URL = 'wss://192.168.1.188:3001'  # ALTERAR ISTO
+WS_URL = 'wss://192.168.1.80:3001'  # ALTERAR ISTO
 
 class WSClient:
     def __init__(self):

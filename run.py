@@ -25,7 +25,7 @@ frame_queue = deque(maxlen=2)
 queue_lock = threading.Lock()
 
 # Configurações padrão
-DEFAULT_IP = '192.168.1.188'
+DEFAULT_IPS = ['192.168.1.150', '192.168.1.188', '192.168.1.202']  # Lista de IPs para tentar
 DEFAULT_PORT = '3001'
 DEFAULT_MODEL = 'models/yolov8n.pt'
 DEFAULT_CONFIDENCE = 0.5
@@ -61,8 +61,42 @@ def show_menu():
             print(f"Erro: {e}")
 
 def get_server_config():
-    """Get WebSocket server configuration (simplified)"""
-    ws_url = f"wss://{DEFAULT_IP}:{DEFAULT_PORT}"
+    """Get WebSocket server configuration - tries multiple IPs"""
+    ws_url = None
+    connected_ip = None
+    
+    print("\n🔍 A procurar servidor...")
+    
+    for ip in DEFAULT_IPS:
+        test_url = f"wss://{ip}:{DEFAULT_PORT}"
+        print(f"   A testar {test_url}...")
+        
+        try:
+            # Teste rápido de conectividade
+            import socket
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(2)  # 2 segundos de timeout
+            result = sock.connect_ex((ip, int(DEFAULT_PORT)))
+            sock.close()
+            
+            if result == 0:
+                print(f"   ✅ Servidor encontrado em {ip}:{DEFAULT_PORT}")
+                connected_ip = ip
+                ws_url = test_url
+                break
+            else:
+                print(f"   ❌ Sem resposta de {ip}")
+        except Exception as e:
+            print(f"   ❌ Erro ao testar {ip}: {e}")
+    
+    if ws_url is None:
+        print("\n❌ Nenhum servidor encontrado na lista de IPs!")
+        print("   Verifique se o servidor está em execução.")
+        print("   IPs testados:")
+        for ip in DEFAULT_IPS:
+            print(f"   - {ip}:{DEFAULT_PORT}")
+        sys.exit(1)
+    
     print(f"\n✅ A usar servidor: {ws_url}")
     return ws_url, DEFAULT_TARGET_FPS
 
@@ -94,7 +128,7 @@ class OpenCVClient:
             'total_client': deque(maxlen=100)
         }
         
-        # SSL context - tenta wss primeiro, se falhar usa ws
+        # SSL context - tenta wss primeiro, se falha usa ws
         self.ssl_context = None
         if ws_url.startswith('wss://'):
             import ssl
@@ -705,7 +739,7 @@ def main():
     # Show menu
     display_mode = show_menu()
     
-    # Get configuration (simplified - no questions)
+    # Get configuration - tries multiple IPs
     ws_url, target_fps = get_server_config()
     
     # Configurações fixas
