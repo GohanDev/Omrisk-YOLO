@@ -1,19 +1,8 @@
-'''from ultralytics import YOLO
-
-class YoloDetector:
-    def __init__(self):
-        self.model = YOLO('yolov8n.pt')
-
-    def detect(self, frame):
-        return self.model(frame, imgsz=320)[0]
-
-    def draw(self, results):
-        return results.plot()'''
-
+# app/yolo/detector.py
 from ultralytics import YOLO
 import cv2
 import numpy as np
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 class YoloDetector:
     def __init__(self, model_path: str = 'models/yolov8n.pt', 
@@ -56,3 +45,13 @@ class YoloDetector:
                 detections.append(detection)
         
         return detections
+    
+    def get_model_info(self) -> Dict[str, Any]:
+        """Get model information"""
+        return {
+            'model_path': self.model_path,
+            'confidence': self.confidence,
+            'device': self.device,
+            'num_classes': len(self.model.names) if hasattr(self.model, 'names') else 0,
+            'class_names': list(self.model.names.values()) if hasattr(self.model, 'names') else []
+        }

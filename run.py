@@ -1,3 +1,4 @@
+# app/run.py
 """
 YOLO Classification Client - Dual Mode (OpenCV or Web UI)
 """
@@ -16,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from app.ws.client import WSClient
 from app.yolo.detector import YoloDetector
 from app.web.server import WebDisplayHandler
+from app.utils.metrics import SystemMonitor, FPSMonitor, ModelMetrics  # NOVO
 
 # Global variables
 web_server = None
@@ -24,10 +26,15 @@ shutdown_event = threading.Event()
 frame_queue = deque(maxlen=2)
 queue_lock = threading.Lock()
 
+# Global metrics
+system_monitor = None
+fps_monitor = None
+model_metrics = None
+
 # Configurações padrão
-DEFAULT_IPS = ['192.168.1.150', '192.168.1.188', '192.168.1.202']  # Lista de IPs para tentar
+DEFAULT_IPS = ['192.168.1.150', '192.168.1.188', '192.168.1.202','192.168.1.80']  # Lista de IPs para tentar
 DEFAULT_PORT = '3001'
-DEFAULT_MODEL = 'models/yolov8n.pt'
+DEFAULT_MODEL = 'models/yolo11n.pt'
 DEFAULT_CONFIDENCE = 0.5
 DEFAULT_TARGET_FPS = 30
 
@@ -72,10 +79,9 @@ def get_server_config():
         print(f"   A testar {test_url}...")
         
         try:
-            # Teste rápido de conectividade
             import socket
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(2)  # 2 segundos de timeout
+            sock.settimeout(2)
             result = sock.connect_ex((ip, int(DEFAULT_PORT)))
             sock.close()
             
@@ -100,8 +106,9 @@ def get_server_config():
     print(f"\n✅ A usar servidor: {ws_url}")
     return ws_url, DEFAULT_TARGET_FPS
 
+
 class OpenCVClient:
-    """Simple OpenCV display client with comprehensive timing"""
+    """Simple OpenCV display client with comprehensive timing and metrics"""
     
     def __init__(self, ws_url: str, model_path: str, confidence: float, device: str, target_fps: int = 30):
         self.ws_url = ws_url
@@ -109,15 +116,12 @@ class OpenCVClient:
         self.target_fps = target_fps
         self.running = False
         self.total_frames = 0
-        self.fps = 0
-        self.last_fps_update = time.time()
-        self.fps_frame_count = 0
         
-        # Timing metrics storage - SPLIT NETWORK TIMING
+        # Timing metrics storage
         self.timings = {
-            'request_send': deque(maxlen=100),    # Time to send request
-            'response_wait': deque(maxlen=100),   # Time waiting for server response
-            'network_total': deque(maxlen=100),   # request_send + response_wait
+            'request_send': deque(maxlen=100),
+            'response_wait': deque(maxlen=100),
+            'network_total': deque(maxlen=100),
             'decode': deque(maxlen=100),
             'yolo_total': deque(maxlen=100),
             'yolo_preprocess': deque(maxlen=100),
@@ -128,7 +132,7 @@ class OpenCVClient:
             'total_client': deque(maxlen=100)
         }
         
-        # SSL context - tenta wss primeiro, se falha usa ws
+        # SSL context
         self.ssl_context = None
         if ws_url.startswith('wss://'):
             import ssl
@@ -138,6 +142,9 @@ class OpenCVClient:
         """Run OpenCV display client"""
         import websockets
         
+        # Initialize global metrics
+        global system_monitor, fps_monitor, model_metrics
+        
         print(f"\n🔌 A conectar a {self.ws_url}...")
         
         # Tentativa com SSL primeiro
@@ -146,7 +153,6 @@ class OpenCVClient:
                 await self._process_stream(websocket)
         except Exception as e:
             print(f"Falha com wss://, a tentar ws://...")
-            # Tentar sem SSL
             ws_url_http = self.ws_url.replace('wss://', 'ws://')
             try:
                 async with websockets.connect(ws_url_http) as websocket:
@@ -156,8 +162,17 @@ class OpenCVClient:
                 print(f"Erro de conexão: {e2}")
     
     async def _process_stream(self, websocket):
-        """Process the stream after connection - WITH SPLIT NETWORK TIMING"""
+        """Process the stream after connection"""
+        global system_monitor, fps_monitor, model_metrics
+        
         print("✅ Conectado ao servidor websocket")
+        
+        # Initialize metrics
+        system_monitor = SystemMonitor(interval=1.0, max_samples=120)
+        system_monitor.start()
+        
+        fps_monitor = FPSMonitor(window_size=30)
+        model_metrics = ModelMetrics()
         
         # Receive welcome message
         try:
@@ -176,66 +191,60 @@ class OpenCVClient:
         print("📊 Pressione 'q' ou 'ESC' para sair")
         print("-"*50)
         
+        last_print_time = time.time()
+        
         while self.running:
             try:
                 # ==========================================
-                # 1. REQUEST SEND TIME (client → server)
+                # 1. REQUEST SEND + RESPONSE WAIT (NETWORK)
                 # ==========================================
                 t_request_start = time.perf_counter()
-                
                 await websocket.send(json.dumps({'type': 'request_frame'}))
-                
                 t_request_end = time.perf_counter()
                 request_send_ms = (t_request_end - t_request_start) * 1000
                 self.timings['request_send'].append(request_send_ms)
                 
-                # ==========================================
-                # 2. RESPONSE WAIT TIME (server → client)
-                # ==========================================
                 t_wait_start = time.perf_counter()
-                
                 response = await websocket.recv()
-                
                 t_wait_end = time.perf_counter()
                 response_wait_ms = (t_wait_end - t_wait_start) * 1000
                 self.timings['response_wait'].append(response_wait_ms)
                 
-                # Calculate total network time
                 network_total_ms = request_send_ms + response_wait_ms
                 self.timings['network_total'].append(network_total_ms)
                 
-                # Parse response
                 data = json.loads(response)
-                
                 if 'image_data' not in data:
                     continue
                 
                 # ==========================================
-                # 3. DECODE TIME (hex to frame)
+                # 2. DECODE (receive + decode)
                 # ==========================================
                 t_decode_start = time.perf_counter()
-                
                 img_bytes = bytes.fromhex(data['image_data'])
                 np_arr = np.frombuffer(img_bytes, np.uint8)
                 frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-                
                 t_decode_end = time.perf_counter()
                 decode_time_ms = (t_decode_end - t_decode_start) * 1000
                 self.timings['decode'].append(decode_time_ms)
+                
+                # Update FPS for receive+decode stage
+                fps_monitor.update('receive_decode')
                 
                 if frame is None:
                     continue
                 
                 # ==========================================
-                # 4. YOLO INFERENCE
+                # 3. YOLO INFERENCE
                 # ==========================================
                 t_yolo_start = time.perf_counter()
-                
                 results = self.detector.detect(frame)
-                
                 t_yolo_end = time.perf_counter()
                 yolo_total_ms = (t_yolo_end - t_yolo_start) * 1000
                 self.timings['yolo_total'].append(yolo_total_ms)
+                
+                # Update FPS for YOLO inference stage
+                fps_monitor.update('yolo_inference')
                 
                 # Extract YOLO's internal timings
                 if hasattr(results, 'speed'):
@@ -251,42 +260,38 @@ class OpenCVClient:
                 self.timings['yolo_inference'].append(yolo_inference)
                 self.timings['yolo_postprocess'].append(yolo_postprocess)
                 
+                # Update model metrics
+                metrics = model_metrics.update(results)
+                
                 # ==========================================
-                # 5. DRAW TIME (bounding boxes)
+                # 4. DRAW
                 # ==========================================
                 t_draw_start = time.perf_counter()
-                
                 annotated_frame = self.detector.draw(results)
-                
                 t_draw_end = time.perf_counter()
                 draw_time_ms = (t_draw_end - t_draw_start) * 1000
                 self.timings['draw'].append(draw_time_ms)
                 
-                # Get number of detections
-                num_detections = 0
-                if results.boxes is not None:
-                    num_detections = len(results.boxes)
+                num_detections = len(results.boxes) if results.boxes is not None else 0
                 
                 # ==========================================
-                # 6. DISPLAY RENDER TIME
+                # 5. DISPLAY
                 # ==========================================
                 t_display_start = time.perf_counter()
                 
                 # Add timing info to frame
                 y_pos = 30
-                cv2.putText(annotated_frame, f"FPS: {self.fps:.1f}", (10, y_pos), 
+                cv2.putText(annotated_frame, f"FPS: {fps_monitor.total_fps:.1f}", (10, y_pos), 
                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
                 cv2.putText(annotated_frame, f"Objects: {num_detections}", (10, y_pos + 25),
                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
-                cv2.putText(annotated_frame, f"Request: {request_send_ms:.1f}ms", (10, y_pos + 50),
+                cv2.putText(annotated_frame, f"Network: {network_total_ms:.1f}ms", (10, y_pos + 50),
                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 200, 0), 1)
-                cv2.putText(annotated_frame, f"Response: {response_wait_ms:.1f}ms", (10, y_pos + 70),
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 200, 0), 1)
-                cv2.putText(annotated_frame, f"Decode: {decode_time_ms:.1f}ms", (10, y_pos + 90),
+                cv2.putText(annotated_frame, f"Decode: {decode_time_ms:.1f}ms", (10, y_pos + 70),
                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
-                cv2.putText(annotated_frame, f"YOLO: {yolo_total_ms:.1f}ms", (10, y_pos + 110),
+                cv2.putText(annotated_frame, f"YOLO: {yolo_total_ms:.1f}ms", (10, y_pos + 90),
                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
-                cv2.putText(annotated_frame, f"Draw: {draw_time_ms:.1f}ms", (10, y_pos + 130),
+                cv2.putText(annotated_frame, f"Draw: {draw_time_ms:.1f}ms", (10, y_pos + 110),
                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
                 
                 cv2.imshow('YOLO Classification', annotated_frame)
@@ -295,25 +300,22 @@ class OpenCVClient:
                 display_time_ms = (t_display_end - t_display_start) * 1000
                 self.timings['display'].append(display_time_ms)
                 
+                # Update FPS for display stage
+                fps_monitor.update('display')
+                
                 # ==========================================
-                # 7. CALCULATE TOTAL CLIENT TIME
+                # 6. CALCULATE TOTAL
                 # ==========================================
                 total_client_ms = network_total_ms + decode_time_ms + yolo_total_ms + draw_time_ms + display_time_ms
                 self.timings['total_client'].append(total_client_ms)
                 
-                # Update metrics
                 self.total_frames += 1
-                self.fps_frame_count += 1
                 
-                # Update FPS
+                # Print summary every 5 seconds
                 current_time = time.time()
-                if current_time - self.last_fps_update >= 1.0:
-                    self.fps = self.fps_frame_count
-                    self.fps_frame_count = 0
-                    self.last_fps_update = current_time
-                    
-                    # Print detailed timing every second
-                    self._print_timing_summary()
+                if current_time - last_print_time >= 5.0:
+                    self._print_metrics_summary()
+                    last_print_time = current_time
                 
                 # Check for exit key
                 key = cv2.waitKey(1) & 0xFF
@@ -333,54 +335,82 @@ class OpenCVClient:
         
         cv2.destroyAllWindows()
         self._print_final_stats()
+        
+        # Stop system monitor
+        if system_monitor:
+            system_monitor.stop()
     
-    def _print_timing_summary(self):
-        """Print timing summary for last second"""
-        if not self.timings['total_client']:
-            return
-            
-        # Calculate averages from last measurements
-        avg_request = sum(list(self.timings['request_send'])[-30:]) / min(30, len(self.timings['request_send']))
-        avg_response = sum(list(self.timings['response_wait'])[-30:]) / min(30, len(self.timings['response_wait']))
-        avg_network = sum(list(self.timings['network_total'])[-30:]) / min(30, len(self.timings['network_total']))
-        avg_decode = sum(list(self.timings['decode'])[-30:]) / min(30, len(self.timings['decode']))
-        avg_yolo = sum(list(self.timings['yolo_total'])[-30:]) / min(30, len(self.timings['yolo_total']))
-        avg_draw = sum(list(self.timings['draw'])[-30:]) / min(30, len(self.timings['draw']))
-        avg_display = sum(list(self.timings['display'])[-30:]) / min(30, len(self.timings['display']))
-        avg_total = sum(list(self.timings['total_client'])[-30:]) / min(30, len(self.timings['total_client']))
+    def _print_metrics_summary(self):
+        """Print metrics summary"""
+        global system_monitor, fps_monitor, model_metrics
         
-        # Get YOLO internal averages
-        avg_pre = sum(list(self.timings['yolo_preprocess'])[-30:]) / min(30, len(self.timings['yolo_preprocess']))
-        avg_inf = sum(list(self.timings['yolo_inference'])[-30:]) / min(30, len(self.timings['yolo_inference']))
-        avg_post = sum(list(self.timings['yolo_postprocess'])[-30:]) / min(30, len(self.timings['yolo_postprocess']))
+        print("\n" + "="*70)
+        print(f"📊 METRICS SUMMARY (Frame {self.total_frames})")
+        print("="*70)
         
-        print(f"\n{'='*70}")
-        print(f"📊 FRAME {self.total_frames} | FPS: {self.fps:.1f}")
-        print(f"{'='*70}")
-        print(f"📡 NETWORK:")
-        print(f"   ├─ Request Send:  {avg_request:6.1f}ms  (client → server)")
-        print(f"   ├─ Response Wait: {avg_response:6.1f}ms  (server → client)")
-        print(f"   └─ Total Network: {avg_network:6.1f}ms")
-        print(f"🔓 DECODE:      {avg_decode:6.1f}ms  (hex → frame)")
-        print(f"🤖 YOLO TOTAL:  {avg_yolo:6.1f}ms")
-        print(f"   ├─ Preproc:   {avg_pre:6.1f}ms")
-        print(f"   ├─ Inference: {avg_inf:6.1f}ms")
-        print(f"   └─ Postproc:  {avg_post:6.1f}ms")
-        print(f"🎨 DRAW:        {avg_draw:6.1f}ms  (bounding boxes)")
-        print(f"🖥️ DISPLAY:     {avg_display:6.1f}ms  (imshow)")
-        print(f"{'-'*70}")
-        print(f"📊 CLIENT TOTAL: {avg_total:6.1f}ms")
-        print(f"{'='*70}\n")
+        # System metrics
+        if system_monitor:
+            stats = system_monitor.get_stats()
+            print(f"💻 CPU: {stats['cpu']['avg']:.1f}% (avg) | {stats['cpu']['max']:.1f}% (peak)")
+            print(f"🧠 RAM: {stats['ram']['avg']:.0f}MB (avg) | {stats['ram']['max']:.0f}MB (peak)")
+        
+        # FPS metrics
+        if fps_monitor:
+            fps_stats = fps_monitor.get_stats()
+            print(f"\n🎬 FPS:")
+            for stage, values in fps_stats.items():
+                if stage != 'total':
+                    print(f"   {stage}: {values['avg']:.1f} (avg) | {values['min']:.1f} (min) | {values['max']:.1f} (max)")
+            print(f"   Total: {fps_stats['total']['current']:.1f}")
+        
+        # Model metrics
+        if model_metrics:
+            stats = model_metrics.get_stats()
+            print(f"\n🤖 Model:")
+            print(f"   Avg Confidence: {stats['avg_confidence']['avg']:.3f}")
+            print(f"   Avg Detections: {stats['num_detections']['avg']:.1f}")
+            print(f"   Detection Rate: {stats['detection_rate']:.1f}%")
+        
+        print("="*70)
     
     def _print_final_stats(self):
         """Print final statistics"""
+        global system_monitor, fps_monitor, model_metrics
+        
         print("\n" + "="*70)
-        print("📈 FINAL TIMING STATISTICS")
+        print("📈 FINAL STATISTICS")
         print("="*70)
         print(f"Total frames processed: {self.total_frames}")
-        print(f"Average FPS: {self.fps:.1f}")
-        print("\n--- AVERAGE TIMINGS (all frames) ---")
         
+        # System metrics
+        if system_monitor:
+            stats = system_monitor.get_stats()
+            print("\n--- SYSTEM RESOURCES ---")
+            print(f"CPU Average: {stats['cpu']['avg']:.1f}%")
+            print(f"CPU Peak:    {stats['cpu']['max']:.1f}%")
+            print(f"RAM Average: {stats['ram']['avg']:.0f} MB")
+            print(f"RAM Peak:    {stats['ram']['max']:.0f} MB")
+            print(f"RAM Total:   {stats['ram']['total_mb']:.0f} MB")
+        
+        # FPS metrics
+        if fps_monitor:
+            fps_stats = fps_monitor.get_stats()
+            print("\n--- FPS METRICS ---")
+            for stage, values in fps_stats.items():
+                if stage != 'total':
+                    print(f"{stage:20s}: Avg: {values['avg']:6.1f} | Min: {values['min']:6.1f} | Max: {values['max']:6.1f}")
+            print(f"Total FPS: {fps_stats['total']['current']:.1f}")
+        
+        # Model metrics
+        if model_metrics:
+            stats = model_metrics.get_stats()
+            print("\n--- MODEL METRICS ---")
+            print(f"Avg Confidence:  {stats['avg_confidence']['avg']:.3f}")
+            print(f"Avg Detections:  {stats['num_detections']['avg']:.1f}")
+            print(f"Detection Rate:  {stats['detection_rate']:.1f}%")
+            print(f"Total Samples:   {stats['num_detections']['samples']}")
+        
+        print("\n--- TIMING METRICS (avg) ---")
         if self.timings['request_send']:
             print(f"Request Send:   {sum(self.timings['request_send'])/len(self.timings['request_send']):6.1f}ms")
         if self.timings['response_wait']:
@@ -408,6 +438,7 @@ class OpenCVClient:
         """Stop the client"""
         self.running = False
 
+
 class OptimizedWebClient:
     """Web UI client (optimized for browser display)"""
     
@@ -425,7 +456,7 @@ class OptimizedWebClient:
         self.current_detections = 0
         self.detections = []
         
-        # Timing metrics - SPLIT NETWORK TIMING
+        # Timing metrics
         self.timings = {
             'request_send': deque(maxlen=100),
             'response_wait': deque(maxlen=100),
@@ -444,7 +475,7 @@ class OptimizedWebClient:
         # Thread pool for parallel processing
         self.executor = ThreadPoolExecutor(max_workers=2)
         
-        # SSL context - tenta wss primeiro
+        # SSL context
         self.ssl_context = None
         if ws_url.startswith('wss://'):
             import ssl
@@ -463,14 +494,12 @@ class OptimizedWebClient:
             try:
                 frame_start = time.time()
                 
-                # Measure request send
                 t_request_start = time.perf_counter()
                 await websocket.send(json.dumps({'type': 'request_frame'}))
                 t_request_end = time.perf_counter()
                 request_send_ms = (t_request_end - t_request_start) * 1000
                 self.timings['request_send'].append(request_send_ms)
                 
-                # Measure response wait
                 t_wait_start = time.perf_counter()
                 response = await websocket.recv()
                 t_wait_end = time.perf_counter()
@@ -485,7 +514,6 @@ class OptimizedWebClient:
                 if 'image_data' not in data:
                     continue
                 
-                # Measure decode
                 t_decode_start = time.perf_counter()
                 img_bytes = bytes.fromhex(data['image_data'])
                 np_arr = np.frombuffer(img_bytes, np.uint8)
@@ -513,15 +541,19 @@ class OptimizedWebClient:
                 await asyncio.sleep(0.1)
     
     def process_frame(self, frame):
-        """Process a single frame"""
+        """Process a single frame with metrics"""
+        global model_metrics
+        
         try:
-            process_start = time.time()
-            
             t_yolo_start = time.perf_counter()
             results = self.detector.detect(frame)
             t_yolo_end = time.perf_counter()
             inference_time = (t_yolo_end - t_yolo_start) * 1000
             self.timings['yolo'].append(inference_time)
+            
+            # Update model metrics
+            if model_metrics:
+                model_metrics.update(results)
             
             t_draw_start = time.perf_counter()
             annotated_frame = self.detector.draw(results)
@@ -534,7 +566,6 @@ class OptimizedWebClient:
             else:
                 detections = []
             
-            # Compress with lower quality for web
             _, buffer = cv2.imencode('.jpg', annotated_frame, 
                                     [cv2.IMWRITE_JPEG_QUALITY, 40])
             jpeg_data = buffer.tobytes()
@@ -552,6 +583,8 @@ class OptimizedWebClient:
     
     async def process_frames(self):
         """Background task to process frames"""
+        global fps_monitor
+        
         while self.running and not shutdown_event.is_set():
             frame = None
             
@@ -577,6 +610,11 @@ class OptimizedWebClient:
                 self.detections = result['detections']
                 self.current_detections = result['num_detections']
                 self.latest_jpeg = result['jpeg']
+                
+                # Update FPS
+                if fps_monitor:
+                    fps_monitor.update('display')
+                    fps_monitor.update('yolo_inference')
                 
                 current_time = time.time()
                 if current_time - self.last_fps_update >= 1.0:
@@ -622,11 +660,19 @@ class OptimizedWebClient:
     
     async def run(self):
         """Run web client"""
+        global system_monitor, fps_monitor, model_metrics
+        
         import websockets
+        
+        # Initialize metrics
+        system_monitor = SystemMonitor(interval=1.0, max_samples=120)
+        system_monitor.start()
+        
+        fps_monitor = FPSMonitor(window_size=30)
+        model_metrics = ModelMetrics()
         
         print(f"\n🔌 A conectar a {self.ws_url}...")
         
-        # Tentativa com SSL primeiro
         try:
             async with websockets.connect(self.ws_url, ssl=self.ssl_context) as websocket:
                 await self._process_stream(websocket)
@@ -639,6 +685,9 @@ class OptimizedWebClient:
                     await self._process_stream(websocket)
             except Exception as e2:
                 print(f"❌ Erro de conexão: {e2}")
+        
+        if system_monitor:
+            system_monitor.stop()
     
     async def _process_stream(self, websocket):
         """Process the stream after connection"""
@@ -655,28 +704,84 @@ class OptimizedWebClient:
         fetch_task = asyncio.create_task(self.fetch_frames(websocket))
         process_task = asyncio.create_task(self.process_frames())
         
+        last_print_time = time.time()
+        
         while self.running and not shutdown_event.is_set():
+            # Print metrics summary every 10 seconds
+            current_time = time.time()
+            if current_time - last_print_time >= 10.0:
+                self._print_metrics_summary()
+                last_print_time = current_time
+            
             await asyncio.sleep(0.1)
         
         fetch_task.cancel()
         process_task.cancel()
         
-        # Print final stats
+        self._print_final_stats()
+    
+    def _print_metrics_summary(self):
+        """Print metrics summary for web client"""
+        global system_monitor, fps_monitor, model_metrics
+        
+        print("\n" + "="*70)
+        print(f"📊 WEB CLIENT METRICS (Frame {self.total_frames})")
+        print("="*70)
+        
+        if system_monitor:
+            stats = system_monitor.get_stats()
+            print(f"💻 CPU: {stats['cpu']['avg']:.1f}% (avg) | {stats['cpu']['max']:.1f}% (peak)")
+            print(f"🧠 RAM: {stats['ram']['avg']:.0f}MB (avg) | {stats['ram']['max']:.0f}MB (peak)")
+        
+        if fps_monitor:
+            fps_stats = fps_monitor.get_stats()
+            print(f"\n🎬 FPS: {fps_stats['total']['current']:.1f}")
+            for stage, values in fps_stats.items():
+                if stage != 'total':
+                    print(f"   {stage}: {values['avg']:.1f} (avg)")
+        
+        if model_metrics:
+            stats = model_metrics.get_stats()
+            print(f"\n🤖 Model:")
+            print(f"   Avg Confidence: {stats['avg_confidence']['avg']:.3f}")
+            print(f"   Detection Rate: {stats['detection_rate']:.1f}%")
+        
+        print("="*70)
+    
+    def _print_final_stats(self):
+        """Print final statistics"""
+        global system_monitor, fps_monitor, model_metrics
+        
         print("\n" + "="*70)
         print("📈 WEB CLIENT FINAL STATISTICS")
         print("="*70)
         print(f"Frames received: {self.stats['total_frames_received']}")
         print(f"Frames processed: {self.stats['total_frames_processed']}")
         print(f"Frames dropped: {self.stats['dropped_frames']}")
-        print(f"Average FPS: {self.fps:.1f}")
-        if self.timings['yolo']:
-            print(f"Avg YOLO time: {sum(self.timings['yolo'])/len(self.timings['yolo']):.1f}ms")
+        
+        if system_monitor:
+            stats = system_monitor.get_stats()
+            print(f"\nCPU Average: {stats['cpu']['avg']:.1f}%")
+            print(f"CPU Peak:    {stats['cpu']['max']:.1f}%")
+            print(f"RAM Average: {stats['ram']['avg']:.0f} MB")
+            print(f"RAM Peak:    {stats['ram']['max']:.0f} MB")
+        
+        if fps_monitor:
+            fps_stats = fps_monitor.get_stats()
+            print(f"\nFPS: {fps_stats['total']['current']:.1f}")
+        
+        if model_metrics:
+            stats = model_metrics.get_stats()
+            print(f"\nAvg Confidence: {stats['avg_confidence']['avg']:.3f}")
+            print(f"Detection Rate: {stats['detection_rate']:.1f}%")
+        
         print("="*70)
     
     def stop(self):
         """Stop the client"""
         self.running = False
         self.executor.shutdown(wait=False)
+
 
 def run_web_server_thread(port, use_https, cert_path):
     """Run web server in a separate thread"""
@@ -725,6 +830,7 @@ def run_web_server_thread(port, use_https, cert_path):
     
     web_server.serve_forever()
 
+
 def signal_handler(signum, frame):
     """Handle Ctrl+C gracefully"""
     print("\n\n🛑 A encerrar...")
@@ -734,6 +840,7 @@ def signal_handler(signum, frame):
     if web_server:
         web_server.shutdown()
     sys.exit(0)
+
 
 def main():
     # Show menu
@@ -745,7 +852,7 @@ def main():
     # Configurações fixas
     model_path = DEFAULT_MODEL
     confidence = DEFAULT_CONFIDENCE
-    device = 'cpu'  # Sempre CPU
+    device = 'cpu'
     
     print("\n" + "="*50)
     print("🚀 INICIANDO CLASSIFICAÇÃO")
@@ -766,7 +873,6 @@ def main():
     global ws_client
     
     if display_mode == 'opencv':
-        # OpenCV mode (with complete timing)
         ws_client = OpenCVClient(ws_url, model_path, confidence, device, target_fps)
         try:
             asyncio.run(ws_client.run())
@@ -774,10 +880,8 @@ def main():
             print("\n👋 Programa terminado")
     
     else:  # web mode
-        # Web UI mode
         ws_client = OptimizedWebClient(ws_url, model_path, confidence, device, target_fps)
         
-        # Start web server (port 8080 for HTTP, 8443 for HTTPS)
         use_https = ws_url.startswith('wss')
         web_port = 8443 if use_https else 8080
         
@@ -797,6 +901,7 @@ def main():
         finally:
             if web_server:
                 web_server.shutdown()
+
 
 if __name__ == "__main__":
     main()
